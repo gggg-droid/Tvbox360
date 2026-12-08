@@ -1,68 +1,84 @@
-name: Build TV Box UI
+name: TV Box 360
 
 on:
   push:
-    branches: [main, master]
-  pull_request:
   workflow_dispatch:
 
-jobs:
-  # 1) Compila no PC e gera as capturas PNG da interface (sempre funciona).
-  preview:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Compilar e gerar capturas
-        run: |
-          make
-          mkdir -p out
-          ./build/snapshot out/preview-apps.png 0 0
-          ./build/snapshot out/preview-continuar.png 1 2
-          ./build/snapshot out/preview-lateral.png 2 -1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: preview
-          path: out/*.png
+permissions:
+  contents: read
 
-  # 2) Compila para Xbox 360. Precisa do toolchain (xsdk/libxenon).
-  #    Configure em Settings > Secrets and variables > Actions > Variables:
-  #    XSDK_URL = link direto de um .tar.gz/.zip do seu xsdk (pasta raiz com "rules").
-  xbox360:
+jobs:
+  previa:
+    name: Prévia 720p
     runs-on: ubuntu-latest
-    env:
-      XSDK_URL: ${{ vars.XSDK_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Verificar toolchain
-        id: chk
-        run: |
-          if [ -z "$XSDK_URL" ]; then
-            echo "::notice::Variável XSDK_URL não definida - build do Xbox 360 ignorado (o preview continua funcionando)."
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Baixar xsdk
-        if: steps.chk.outputs.ok == 'true'
-        run: |
-          mkdir -p "$HOME/xsdk" && cd "$HOME/xsdk"
-          curl -fsSL "$XSDK_URL" -o xsdk.pkg
-          case "$XSDK_URL" in
-            *.zip) unzip -q xsdk.pkg ;;
-            *)     tar -xf xsdk.pkg ;;
-          esac
-          rm xsdk.pkg
-          # se o pacote veio dentro de uma subpasta, entra nela
-          if [ ! -f rules ]; then d=$(dirname "$(find . -maxdepth 3 -name rules | head -1)"); mv "$d"/* . 2>/dev/null || true; fi
-          ls
-      - name: Compilar para Xbox 360
-        if: steps.chk.outputs.ok == 'true'
-        run: |
-          export DEVKITXENON="$HOME/xsdk"
-          export PATH="$DEVKITXENON/bin:$PATH"
-          make -f Makefile.xenon
-      - uses: actions/upload-artifact@v4
-        if: steps.chk.outputs.ok == 'true'
+      - uses: actions/checkout@v6
+      - name: Desenhar as telas e testar os botões
+        run: make preview
+      - uses: actions/upload-artifact@v7
         with:
-          name: tvbox-xbox360
-          path: build/xenon/tvbox.elf32
+          name: previa-720p
+          path: out/*.png
+          if-no-files-found: error
+
+  xbox:
+    name: default.xex (XDK)
+    needs: previa
+    runs-on: windows-latest
+    env:
+      XDK_URL: ${{ secrets.XDK_URL }}
+      XDK_REPO: ${{ vars.XDK_REPO }}
+      XDK_TAG: ${{ vars.XDK_TAG }}
+      GH_TOKEN: ${{ secrets.XDK_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verificar se o XDK foi configurado
+        id: cfg
+        shell: pwsh
+        run: |
+          if ($env:XDK_URL -or ($env:XDK_REPO -and $env:XDK_TAG)) {
+            "tem=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "tem=false" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::XDK não configurado: o default.xex NÃO foi gerado. Veja o README."
+            "### XDK não configurado`nSó a prévia foi gerada. Veja o README." >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Baixar o XDK
+        if: steps.cfg.outputs.tem == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $dl = Join-Path $env:RUNNER_TEMP 'xdk-dl'
+          $out = Join-Path $env:RUNNER_TEMP 'xdk'
+          New-Item -ItemType Directory -Force $dl, $out | Out-Null
+          if ($env:XDK_URL) {
+            Invoke-WebRequest -Uri $env:XDK_URL -OutFile (Join-Path $dl 'xdk.pacote')
+          } else {
+            gh release download $env:XDK_TAG --repo $env:XDK_REPO --dir $dl
+            if ($LASTEXITCODE -ne 0) { throw 'Não consegui baixar a release. Confira XDK_REPO, XDK_TAG e XDK_TOKEN.' }
+          }
+          $pacote = Get-ChildItem $dl -File | Sort-Object Name | Select-Object -First 1
+          7z x $pacote.FullName "-o$out" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'O arquivo baixado não é um zip/7z válido.' }
+
+      - name: Runtime do Visual C++ 2010 (usado pelo cl.exe do XDK)
+        if: steps.cfg.outputs.tem == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: choco install vcredist2010 -y --no-progress
+
+      - name: Compilar
+        if: steps.cfg.outputs.tem == 'true'
+        shell: pwsh
+        run: ./scripts/build_xbox.ps1 -XdkDir (Join-Path $env:RUNNER_TEMP 'xdk')
+
+      - uses: actions/upload-artifact@v7
+        if: steps.cfg.outputs.tem == 'true'
+        with:
+          name: tvbox360-xex
+          path: dist/
+          if-no-files-found: error
+          

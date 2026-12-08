@@ -1,0 +1,68 @@
+name: Build TV Box UI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 1) Compila no PC e gera as capturas PNG da interface (sempre funciona).
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar e gerar capturas
+        run: |
+          make
+          mkdir -p out
+          ./build/snapshot out/preview-apps.png 0 0
+          ./build/snapshot out/preview-continuar.png 1 2
+          ./build/snapshot out/preview-lateral.png 2 -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: out/*.png
+
+  # 2) Compila para Xbox 360. Precisa do toolchain (xsdk/libxenon).
+  #    Configure em Settings > Secrets and variables > Actions > Variables:
+  #    XSDK_URL = link direto de um .tar.gz/.zip do seu xsdk (pasta raiz com "rules").
+  xbox360:
+    runs-on: ubuntu-latest
+    env:
+      XSDK_URL: ${{ vars.XSDK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verificar toolchain
+        id: chk
+        run: |
+          if [ -z "$XSDK_URL" ]; then
+            echo "::notice::Variável XSDK_URL não definida - build do Xbox 360 ignorado (o preview continua funcionando)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Baixar xsdk
+        if: steps.chk.outputs.ok == 'true'
+        run: |
+          mkdir -p "$HOME/xsdk" && cd "$HOME/xsdk"
+          curl -fsSL "$XSDK_URL" -o xsdk.pkg
+          case "$XSDK_URL" in
+            *.zip) unzip -q xsdk.pkg ;;
+            *)     tar -xf xsdk.pkg ;;
+          esac
+          rm xsdk.pkg
+          # se o pacote veio dentro de uma subpasta, entra nela
+          if [ ! -f rules ]; then d=$(dirname "$(find . -maxdepth 3 -name rules | head -1)"); mv "$d"/* . 2>/dev/null || true; fi
+          ls
+      - name: Compilar para Xbox 360
+        if: steps.chk.outputs.ok == 'true'
+        run: |
+          export DEVKITXENON="$HOME/xsdk"
+          export PATH="$DEVKITXENON/bin:$PATH"
+          make -f Makefile.xenon
+      - uses: actions/upload-artifact@v4
+        if: steps.chk.outputs.ok == 'true'
+        with:
+          name: tvbox-xbox360
+          path: build/xenon/tvbox.elf32
